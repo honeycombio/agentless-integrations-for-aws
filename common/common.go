@@ -1,6 +1,7 @@
 package common
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"net/http"
@@ -8,9 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/kms"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/honeycombio/honeytail/parsers"
 	"github.com/honeycombio/honeytail/parsers/htjson"
 	"github.com/honeycombio/honeytail/parsers/keyval"
@@ -67,19 +67,21 @@ func InitHoneycombFromEnvVars() error {
 		if encryptedWriteKey == "" {
 			return fmt.Errorf("Value for KMS_KEY_ID but no value for HONEYCOMB_WRITE_KEY")
 		} else {
-			kmsSession := session.Must(session.NewSession(&aws.Config{
-				Region: aws.String(os.Getenv("AWS_REGION")),
-			}))
+			ctx := context.Background()
+			awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(os.Getenv("AWS_REGION")))
+			if err != nil {
+				logrus.WithError(err).Error("unable to load AWS config")
+				return fmt.Errorf("unable to load AWS config: %w", err)
+			}
 
-			config := &aws.Config{}
-			svc := kms.New(kmsSession, config)
+			svc := kms.NewFromConfig(awsCfg)
 			cyphertext, err := base64.StdEncoding.DecodeString(encryptedWriteKey)
 			if err != nil {
 				logrus.WithError(err).
 					Error("unable to decode ciphertext in write key")
 				return fmt.Errorf("unable to decode ciphertext in write key")
 			}
-			resp, err := svc.Decrypt(&kms.DecryptInput{
+			resp, err := svc.Decrypt(ctx, &kms.DecryptInput{
 				CiphertextBlob: cyphertext,
 			})
 
