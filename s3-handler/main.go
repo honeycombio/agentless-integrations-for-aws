@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"math/rand"
@@ -12,9 +13,9 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/honeycombio/agentless-integrations-for-aws/common"
 	"github.com/honeycombio/honeytail/httime"
 	"github.com/honeycombio/honeytail/parsers"
@@ -70,13 +71,12 @@ type sampleRateRule struct {
 var sampleRateRules []sampleRateRule
 var lineFilterRules []lineFilterRule
 
-func Handler(request events.S3Event) (Response, error) {
-	sess := session.Must(session.NewSession(&aws.Config{
-		Region: aws.String(os.Getenv("AWS_REGION")),
-	}))
-
-	config := &aws.Config{}
-	svc := s3.New(sess, config)
+func Handler(ctx context.Context, request events.S3Event) (Response, error) {
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(os.Getenv("AWS_REGION")))
+	if err != nil {
+		return Response{}, err
+	}
+	svc := s3.NewFromConfig(awsCfg)
 
 	linesRead, linesKept := 0, 0
 
@@ -90,7 +90,7 @@ func Handler(request events.S3Event) (Response, error) {
 			continue
 		}
 
-		reader, err := getReaderForKey(svc, record.S3.Bucket.Name, record.S3.Object.Key)
+		reader, err := getReaderForKey(ctx, svc, record.S3.Bucket.Name, record.S3.Object.Key)
 		if err != nil {
 			continue
 		}
@@ -396,23 +396,14 @@ func parseXRayTraceID(traceID string, m map[string]interface{}) {
 	}
 }
 
-func getReaderForKey(svc *s3.S3, bucket, key string) (io.ReadCloser, error) {
-	resp, err := svc.GetObject(&s3.GetObjectInput{
-		Bucket: &bucket,
-		Key:    &key,
-	})
+func getReaderForKey(ctx context.Context, svc *s3.Client, bucket, key string) (io.ReadCloser, error) {
+	body, err := getObjectBody(ctx, svc, bucket, key)
 	if err != nil {
-		logrus.WithError(err).WithFields(logrus.Fields{
-			"bucket": bucket,
-			"key":    key,
-		}).Warn("unable to get object from bucket")
 		return nil, err
 	}
 
-	reader := resp.Body
-	// See https://github.com/aws/aws-sdk-go/issues/1292
-	// The default HTTP transport that the AWS SDK uses will decompress objects transparently
-	// if the Content Encoding is gzip. Not everyone or everything properly sets the Content-Encoding
+	reader := body
+	// getObjectBody decompresses objects whose Content-Encoding is gzip. Not everyone or everything properly sets the Content-Encoding
 	// header on their S3 objects, so we could be trying to process gzipped objects and not know it.
 	// Unfortunately, to work around this, the end-user will need to tell us that's what's happening with the FORCE_GZIP env variable.
 
@@ -420,7 +411,7 @@ func getReaderForKey(svc *s3.S3, bucket, key string) (io.ReadCloser, error) {
 	// to attempt to uncompress the object and see if it's gzipped. Unfortunately, this causes us to eat part of
 	// the object Body, so if we're wrong, we need to retry.
 	if forceGunzip {
-		reader, err = gzip.NewReader(resp.Body)
+		reader, err = gzip.NewReader(body)
 		if err == nil {
 			return reader, nil
 		} else if err == gzip.ErrHeader {
@@ -433,22 +424,53 @@ func getReaderForKey(svc *s3.S3, bucket, key string) (io.ReadCloser, error) {
 		}
 		// clean up resources - this body no good now that we've called Read
 		// (we could optimize a way around this but Not Today)
-		resp.Body.Close()
+		body.Close()
 
 		// Retry fetching the object
-		resp, err := svc.GetObject(&s3.GetObjectInput{
-			Bucket: &bucket,
-			Key:    &key,
-		})
+		reader, err = getObjectBody(ctx, svc, bucket, key)
 		if err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{
-				"bucket": bucket,
-				"key":    key,
-			}).Warn("unable to get object from bucket")
 			return nil, err
 		}
-		reader = resp.Body
 	}
 
 	return reader, nil
+}
+
+// getObjectBody returns the object's body, decompressed when its Content-Encoding is gzip.
+func getObjectBody(ctx context.Context, svc *s3.Client, bucket, key string) (io.ReadCloser, error) {
+	resp, err := svc.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: &bucket,
+		Key:    &key,
+	})
+	if err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"bucket": bucket,
+			"key":    key,
+		}).Warn("unable to get object from bucket")
+		return nil, err
+	}
+
+	// s3.Client sends Accept-Encoding: identity, so Go's HTTP transport
+	// leaves a gzip Content-Encoding for us to decode.
+	if !strings.EqualFold(aws.ToString(resp.ContentEncoding), "gzip") {
+		return resp.Body, nil
+	}
+	gz, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		resp.Body.Close()
+		logrus.WithError(err).WithField("key", key).
+			Warn("unable to create gzip reader for object with gzip Content-Encoding")
+		return nil, err
+	}
+	return gzipBody{Reader: gz, body: resp.Body}, nil
+}
+
+// gzipBody closes the S3 response body, which gzip.Reader.Close does not.
+type gzipBody struct {
+	*gzip.Reader
+	body io.ReadCloser
+}
+
+func (g gzipBody) Close() error {
+	return g.body.Close()
 }

@@ -9,12 +9,8 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/aws/aws-sdk-go/aws/credentials"
-
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/endpoints"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -34,17 +30,9 @@ func TestGetReaderForKey(t *testing.T) {
 		io.Copy(w, b)
 	}))
 
-	sess := session.Must(session.NewSession())
+	svc := newTestClient(server.URL)
 
-	svc := s3.New(sess, &aws.Config{
-		Region:           aws.String(endpoints.UsWest2RegionID),
-		DisableSSL:       aws.Bool(true),
-		S3ForcePathStyle: aws.Bool(true),
-		Endpoint:         aws.String(server.URL),
-		Credentials:      credentials.AnonymousCredentials,
-	})
-
-	reader, err := getReaderForKey(svc, "bucket", "key")
+	reader, err := getReaderForKey(t.Context(), svc, "bucket", "key")
 	assert.NoError(t, err)
 
 	b := bytes.Buffer{}
@@ -66,15 +54,9 @@ func TestGetReaderForKey(t *testing.T) {
 		io.Copy(w, b)
 	}))
 
-	svc = s3.New(sess, &aws.Config{
-		Region:           aws.String(endpoints.UsWest2RegionID),
-		DisableSSL:       aws.Bool(true),
-		S3ForcePathStyle: aws.Bool(true),
-		Endpoint:         aws.String(server.URL),
-		Credentials:      credentials.AnonymousCredentials,
-	})
+	svc = newTestClient(server.URL)
 
-	reader, err = getReaderForKey(svc, "bucket", "key")
+	reader, err = getReaderForKey(t.Context(), svc, "bucket", "key")
 	assert.NoError(t, err)
 
 	b = bytes.Buffer{}
@@ -99,15 +81,9 @@ func TestGetReaderForKey(t *testing.T) {
 		io.Copy(w, b)
 	}))
 
-	svc = s3.New(sess, &aws.Config{
-		Region:           aws.String(endpoints.UsWest2RegionID),
-		DisableSSL:       aws.Bool(true),
-		S3ForcePathStyle: aws.Bool(true),
-		Endpoint:         aws.String(server.URL),
-		Credentials:      credentials.AnonymousCredentials,
-	})
+	svc = newTestClient(server.URL)
 
-	reader, err = getReaderForKey(svc, "bucket", "gzipped object no header")
+	reader, err = getReaderForKey(t.Context(), svc, "bucket", "gzipped object no header")
 	assert.NoError(t, err)
 
 	b = bytes.Buffer{}
@@ -120,7 +96,7 @@ func TestGetReaderForKey(t *testing.T) {
 	// retry by forcing gunzip
 	forceGunzip = true
 
-	reader, err = getReaderForKey(svc, "bucket", "gzipped object no header")
+	reader, err = getReaderForKey(t.Context(), svc, "bucket", "gzipped object no header")
 	assert.NoError(t, err)
 
 	b = bytes.Buffer{}
@@ -144,15 +120,9 @@ func TestGetReaderForKey(t *testing.T) {
 		io.Copy(w, b)
 	}))
 
-	svc = s3.New(sess, &aws.Config{
-		Region:           aws.String(endpoints.UsWest2RegionID),
-		DisableSSL:       aws.Bool(true),
-		S3ForcePathStyle: aws.Bool(true),
-		Endpoint:         aws.String(server.URL),
-		Credentials:      credentials.AnonymousCredentials,
-	})
+	svc = newTestClient(server.URL)
 
-	reader, err = getReaderForKey(svc, "bucket", "key")
+	reader, err = getReaderForKey(t.Context(), svc, "bucket", "key")
 	assert.NoError(t, err)
 
 	b = bytes.Buffer{}
@@ -163,4 +133,14 @@ func TestGetReaderForKey(t *testing.T) {
 	assert.Equal(t, "normal payload retry", b.String())
 
 	server.Close()
+}
+
+func newTestClient(endpoint string) *s3.Client {
+	return s3.NewFromConfig(aws.Config{
+		Region:      "us-west-2",
+		Credentials: aws.AnonymousCredentials{},
+	}, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(endpoint)
+		o.UsePathStyle = true
+	})
 }
